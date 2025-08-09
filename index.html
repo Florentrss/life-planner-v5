@@ -1,0 +1,715 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Life Planner</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="icon" href="data:;base64,iVBORw0KGgo=">
+    <style>
+      :root { color-scheme: light dark; }
+      .card { @apply bg-white/70 dark:bg-slate-800/60 backdrop-blur border border-slate-200 dark:border-slate-700 rounded-2xl p-4; }
+      .btn  { @apply inline-flex items-center justify-center rounded-xl px-3 py-2 text-sm border border-slate-300 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-700; }
+      .btn-primary { @apply bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 border-none hover:opacity-90; }
+      .input { @apply w-full rounded-xl border border-slate-300 dark:border-slate-600 bg-transparent px-3 py-2 text-sm; }
+      .badge { @apply inline-flex items-center rounded-full px-2 py-0.5 text-xs border border-slate-300 dark:border-slate-600; }
+      .muted { @apply text-slate-500 dark:text-slate-400; }
+    </style>
+  </head>
+  <body class="bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100">
+    <div id="root"></div>
+
+    <script type="module">
+      import React, {useEffect, useMemo, useRef, useState} from "https://esm.sh/react@18";
+      import { createRoot } from "https://esm.sh/react-dom@18/client";
+      import { format, startOfWeek, addDays, isSameDay, startOfDay, endOfDay } from "https://esm.sh/date-fns@3.6.0";
+      import { fr } from "https://esm.sh/date-fns@3.6.0/locale";
+
+      const LS_KEY = "life-planner-static-v1";
+      const uid = ()=> Math.random().toString(36).slice(2,9);
+
+      function useLocalState(key, initial) {
+        const [state, setState] = useState(()=>{
+          try { const raw = localStorage.getItem(key); return raw ? JSON.parse(raw) : initial; } catch { return initial; }
+        });
+        useEffect(()=>{ try { localStorage.setItem(key, JSON.stringify(state)); } catch {} }, [state]);
+        return [state, setState];
+      }
+
+      const DEFAULT_DATA = {
+        tasks: [], habits: [], goals: [], journal: [],
+        notes: { folders: [{id:"root", name:"Mes notes", parentId:null}], notes: [] },
+        finance: {
+          categories: [
+            { id:"sal", name:"Salaire", type:"income" },
+            { id:"autr", name:"Autres revenus", type:"income" },
+            { id:"log", name:"Logement", type:"expense" },
+            { id:"food", name:"Nourriture", type:"expense" },
+            { id:"trans", name:"Transport", type:"expense" },
+            { id:"lois", name:"Loisirs", type:"expense" },
+            { id:"epar", name:"Épargne", type:"transfer" }
+          ],
+          accounts: [{id:"acc1", name:"Compte courant"}, {id:"acc2", name:"Épargne"}],
+          transactions: []
+        },
+        nutrition: { foods:[], meals:[] },
+        integrations: { appleCalendar: { enabled:false, accountHint:"", lastSync:null } },
+        settings: { startOfWeek:1, pomodoro:{work:25, break:5, longBreak:15, cycles:4}, locale:"fr-FR", timezone:"Europe/Paris" }
+      };
+
+      function Header({onExport, onImport}) {
+        const [open, setOpen] = useState(false);
+        const [txt, setTxt] = useState("");
+        return (
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-3">
+              <div className="h-8 w-8 rounded-xl bg-slate-900 dark:bg-slate-100"></div>
+              <h1 className="text-2xl font-semibold">Life Planner</h1>
+              <span className="badge">v-static</span>
+            </div>
+            <div className="flex gap-2">
+              <button className="btn" onClick={onExport}>Exporter</button>
+              <button className="btn" onClick={()=>setOpen(v=>!v)}>Importer</button>
+            </div>
+            {open && (
+              <div className="fixed inset-0 bg-black/40 flex items-center justify-center p-4" onClick={()=>setOpen(false)}>
+                <div className="card max-w-xl w-full space-y-3" onClick={e=>e.stopPropagation()}>
+                  <div className="text-lg font-semibold">Importer (JSON)</div>
+                  <textarea className="input h-40" value={txt} onChange={e=>setTxt(e.target.value)} placeholder="Collez ici les données JSON exportées"></textarea>
+                  <div className="flex justify-end gap-2">
+                    <button className="btn" onClick={()=>setOpen(false)}>Annuler</button>
+                    <button className="btn btn-primary" onClick={()=>{ onImport(txt); setOpen(false); }}>Importer</button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      }
+
+      function QuickAdd({onAddTask}){
+        const [title,setTitle]=useState("");
+        const [priority,setPriority]=useState("moyenne");
+        return (
+          <div className="card space-y-2">
+            <div className="font-medium">Ajout rapide</div>
+            <div className="flex flex-wrap gap-2 items-center">
+              <input className="input" value={title} onChange={e=>setTitle(e.target.value)} placeholder="Nouvelle tâche…" />
+              <select className="input w-40" value={priority} onChange={e=>setPriority(e.target.value)}>
+                <option value="haute">Haute</option><option value="moyenne">Moyenne</option><option value="basse">Basse</option>
+              </select>
+              <button className="btn btn-primary" onClick={()=>{ if(!title.trim()) return; onAddTask({title, priority}); setTitle(""); }}>Ajouter</button>
+            </div>
+          </div>
+        );
+      }
+
+      function TaskList({tasks, onToggle, onRemove}){
+        return (
+          <div className="space-y-2">
+            {tasks.length===0 && <p className="muted text-sm">Aucune tâche pour le moment.</p>}
+            {tasks.map(t=> (
+              <div key={t.id} className="card flex items-start gap-3">
+                <input type="checkbox" className="mt-1" checked={!!t.doneAt} onChange={()=>onToggle(t.id)} />
+                <div className="flex-1">
+                  <div className="flex items-center gap-2">
+                    <p className={"font-medium " + (t.doneAt ? "line-through muted" : "")}>{t.title}</p>
+                    {t.priority && <span className="badge">{t.priority}</span>}
+                  </div>
+                  {t.notes && <p className="text-sm muted mt-1">{t.notes}</p>}
+                </div>
+                <button className="btn" onClick={()=>onRemove(t.id)}>Supprimer</button>
+              </div>
+            ))}
+          </div>
+        );
+      }
+
+      function Eisenhower({tasks, onUpdate}){
+        const quads = [
+          { title:"Urgent + Important", filter:t=>t.priority==="haute" },
+          { title:"Non urgent + Important", filter:t=>t.priority==="moyenne" },
+          { title:"Urgent + Non important", filter:t=>t.priority==="basse" },
+          { title:"Non urgent + Non important", filter:t=>!["haute","moyenne","basse"].includes(t.priority) }
+        ];
+        return (
+          <div className="grid md:grid-cols-2 gap-3">
+            {quads.map((q,i)=>(
+              <div key={i} className="card">
+                <div className="font-medium mb-2">{q.title}</div>
+                <TaskList tasks={tasks.filter(q.filter)}
+                  onToggle={(id)=>onUpdate(id, t=>({...t, doneAt: t.doneAt? null : new Date().toISOString()}))}
+                  onRemove={(id)=>onUpdate(id, ()=>null)}
+                />
+              </div>
+            ))}
+          </div>
+        );
+      }
+
+      function WeeklyPlanner({date, tasks, onAddBlock}){
+        const sow = startOfWeek(date, {weekStartsOn:1});
+        const days = Array.from({length:7},(_,i)=>addDays(sow,i));
+        const [block,setBlock]=useState({ title:"Bloc", dayIndex:0, start:"09:00", end:"10:00" });
+        return (
+          <div className="card space-y-3">
+            <div className="font-medium">Planification hebdo</div>
+            <div className="grid grid-cols-2 md:grid-cols-7 gap-2">
+              {days.map((d,i)=>(
+                <div key={i} className="border border-slate-200 dark:border-slate-700 rounded-xl p-2 text-sm">
+                  <div className="font-medium">{format(d, "EEE dd MMM", {locale: fr})}</div>
+                  <div className="mt-1 space-y-1">
+                    {tasks.filter(t=> t.due && isSameDay(new Date(t.due), d)).map(t=> (
+                      <span key={t.id} className="badge w-full">{t.title}</span>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div className="border-t border-slate-200 dark:border-slate-700 pt-3 flex flex-wrap items-center gap-2">
+              <input className="input w-52" value={block.title} onChange={e=>setBlock({...block, title:e.target.value})} placeholder="Nom du bloc" />
+              <select className="input w-28" value={String(block.dayIndex)} onChange={e=>setBlock({...block, dayIndex:Number(e.target.value)})}>
+                {days.map((d,i)=>(<option key={i} value={i}>{format(d,"EEE",{locale:fr})}</option>))}
+              </select>
+              <input className="input w-28" type="time" value={block.start} onChange={e=>setBlock({...block,start:e.target.value})} />
+              <input className="input w-28" type="time" value={block.end} onChange={e=>setBlock({...block,end:e.target.value})} />
+              <button className="btn btn-primary" onClick={()=>onAddBlock(days[block.dayIndex], block)}>Bloquer</button>
+            </div>
+          </div>
+        );
+      }
+
+      function Pomodoro({settings}){
+        const [mode,setMode]=useState("work");
+        const [sec,setSec]=useState(settings.work*60);
+        const [run,setRun]=useState(false);
+        const ref=useRef(null);
+        useEffect(()=>{ setSec(settings[mode]*60); },[mode, settings]);
+        useEffect(()=>{
+          if(!run) return;
+          ref.current = setInterval(()=>{
+            setSec(s=>{
+              if(s<=1){ clearInterval(ref.current); setRun(false); setMode(m=> m==="work"?"break":"work"); return 0; }
+              return s-1;
+            });
+          },1000);
+          return ()=>clearInterval(ref.current);
+        },[run]);
+        const m=String(Math.floor(sec/60)).padStart(2,"0");
+        const s=String(sec%60).padStart(2,"0");
+        return (
+          <div className="card flex items-center gap-3">
+            <div className="text-base font-medium">Pomodoro</div>
+            <div className="text-3xl tabular-nums w-28 text-center">{m}:{s}</div>
+            <div className="flex gap-2">
+              <button className="btn btn-primary" onClick={()=>setRun(true)} disabled={run}>Start</button>
+              <button className="btn" onClick={()=>setRun(false)} disabled={!run}>Pause</button>
+              <button className="btn" onClick={()=>{ setRun(false); setSec(settings[mode]*60); }}>Reset</button>
+            </div>
+            <span className="badge ml-auto">{mode==="work"?"Travail":"Pause"}</span>
+          </div>
+        );
+      }
+
+      function Habits({habits,onAdd,onLog,onRemove}){
+        const [title,setTitle]=useState(""); const [target,setTarget]=useState(1); const [unit,setUnit]=useState("fois");
+        const todayKey = format(new Date(),'yyyy-MM-dd');
+        return (
+          <div className="space-y-4">
+            <div className="card flex flex-wrap gap-2 items-center">
+              <input className="input w-64" value={title} onChange={e=>setTitle(e.target.value)} placeholder="Habitude (ex: lire)" />
+              <input className="input w-24" type="number" min="1" value={target} onChange={e=>setTarget(Number(e.target.value)||1)} />
+              <input className="input w-24" value={unit} onChange={e=>setUnit(e.target.value)} />
+              <button className="btn btn-primary" onClick={()=>{ if(!title.trim()) return; onAdd({title,target,unit}); setTitle(""); }}>Ajouter</button>
+            </div>
+            <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-3">
+              {habits.map(h=>{
+                const progress = h.log.filter(l=>l.date===todayKey).reduce((a,b)=>a+b.value,0);
+                const pct = Math.min(100, Math.round((progress/(h.target||1))*100));
+                return (
+                  <div className="card" key={h.id}>
+                    <div className="flex items-center justify-between">
+                      <div className="font-medium">{h.title}</div>
+                      <button className="btn" onClick={()=>onRemove(h.id)}>Supprimer</button>
+                    </div>
+                    <div className="h-2 w-full bg-slate-200 dark:bg-slate-700 rounded-full mt-2">
+                      <div className="h-2 bg-slate-900 dark:bg-slate-100 rounded-full" style={{width: pct+"%"}}></div>
+                    </div>
+                    <div className="text-sm mt-2">{progress} / {h.target} {h.unit} aujourd’hui</div>
+                    <div className="flex gap-2 mt-2">
+                      <button className="btn btn-primary" onClick={()=>onLog(h.id,1)}>+1</button>
+                      <button className="btn" onClick={()=>onLog(h.id,-1)}>-1</button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        );
+      }
+
+      function Goals({goals,onAdd,onUpdate,onRemove}){
+        const [title,setTitle]=useState(""); const [deadline,setDeadline]=useState(""); const [why,setWhy]=useState("");
+        return (
+          <div className="space-y-4">
+            <div className="card grid md:grid-cols-4 gap-2 items-center">
+              <input className="input" value={title} onChange={e=>setTitle(e.target.value)} placeholder="Objectif (ex: -5kg)" />
+              <input className="input" type="date" value={deadline} onChange={e=>setDeadline(e.target.value)} />
+              <input className="input" value={why} onChange={e=>setWhy(e.target.value)} placeholder="Pourquoi / impact" />
+              <button className="btn btn-primary" onClick={()=>{ if(!title.trim()) return; onAdd({title,deadline,why}); setTitle(''); setDeadline(''); setWhy(''); }}>Ajouter</button>
+            </div>
+            <div className="grid md:grid-cols-2 gap-3">
+              {goals.map(g=>(
+                <div className="card space-y-2" key={g.id}>
+                  <div className="flex items-center justify-between">
+                    <div className="font-medium">{g.title}</div>
+                    <button className="btn" onClick={()=>onRemove(g.id)}>Supprimer</button>
+                  </div>
+                  <div className="text-sm muted">Échéance: {g.deadline ? format(new Date(g.deadline), "dd MMM yyyy", {locale: fr}) : "—"}</div>
+                  {g.why && <div className="text-sm">Pourquoi: {g.why}</div>}
+                  <div className="space-y-2">
+                    {(g.keyResults||[]).map(kr=> (
+                      <div key={kr.id} className="grid grid-cols-3 gap-2 items-center">
+                        <input className="input col-span-2" value={kr.title} onChange={e=>onUpdate(g.id, { keyResults: (g.keyResults||[]).map(x=> x.id===kr.id ? {...x, title:e.target.value}:x) })} />
+                        <input className="input" type="number" value={kr.progress} onChange={e=>onUpdate(g.id, { keyResults: (g.keyResults||[]).map(x=> x.id===kr.id ? {...x, progress:Number(e.target.value)||0}:x) })} />
+                      </div>
+                    ))}
+                    <button className="btn" onClick={()=>onUpdate(g.id, { keyResults: [...(g.keyResults||[]), {id:uid(), title:'Résultat clé', progress:0}] })}>Résultat clé</button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        );
+      }
+
+      function Journal({entries,onAdd,onRemove}){
+        const [text,setText]=useState(""); const today = format(new Date(),'yyyy-MM-dd');
+        return (
+          <div className="space-y-4">
+            <div className="card space-y-2">
+              <div className="font-medium">Entrée du jour</div>
+              <textarea className="input h-32" value={text} onChange={e=>setText(e.target.value)} placeholder="Décharge mentale, gratitude, 3 priorités…"></textarea>
+              <div className="flex gap-2">
+                <button className="btn btn-primary" onClick={()=>{ if(!text.trim()) return; onAdd({date:today, text}); setText(''); }}>Enregistrer</button>
+              </div>
+            </div>
+            <div className="grid md:grid-cols-2 gap-3">
+              {entries.map(e=>(
+                <div className="card" key={e.id}>
+                  <div className="flex items-center justify-between">
+                    <div className="font-medium">{format(new Date(e.date), "EEE dd MMM yyyy", {locale: fr})}</div>
+                    <button className="btn" onClick={()=>onRemove(e.id)}>Supprimer</button>
+                  </div>
+                  <p className="whitespace-pre-wrap text-sm mt-2">{e.text}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+        );
+      }
+
+      function NotesPanel({ data, onCreateFolder, onCreateNote, onUpdateNote, onDeleteNote }){
+        const [selectedFolder,setSelectedFolder]=useState("root");
+        const [newFolder,setNewFolder]=useState("");
+        const [newNoteTitle,setNewNoteTitle]=useState("");
+        const [activeNoteId,setActiveNoteId]=useState(null);
+        const folders = data.folders;
+        const notes = data.notes.filter(n=>n.folderId===selectedFolder);
+        const activeNote = data.notes.find(n=>n.id===activeNoteId) || null;
+        return (
+          <div className="grid md:grid-cols-4 gap-3">
+            <div className="card space-y-2">
+              <div className="font-medium">Dossiers</div>
+              {folders.map(f=>(
+                <button key={f.id} className={"btn w-full justify-start " + (selectedFolder===f.id?"btn-primary":"")} onClick={()=>{ setSelectedFolder(f.id); setActiveNoteId(null); }}>{f.name}</button>
+              ))}
+              <div className="flex gap-2">
+                <input className="input" value={newFolder} onChange={e=>setNewFolder(e.target.value)} placeholder="Nouveau dossier" />
+                <button className="btn" onClick={()=>{ if(!newFolder.trim()) return; onCreateFolder(newFolder); setNewFolder(""); }}>Créer</button>
+              </div>
+            </div>
+            <div className="card space-y-2">
+              <div className="font-medium">Notes</div>
+              {notes.map(n=>(
+                <button key={n.id} className={"btn w-full justify-start " + (activeNoteId===n.id?"btn-primary":"")} onClick={()=>setActiveNoteId(n.id)}>{n.title||"Sans titre"}</button>
+              ))}
+              <div className="flex gap-2">
+                <input className="input" value={newNoteTitle} onChange={e=>setNewNoteTitle(e.target.value)} placeholder="Titre de note" />
+                <button className="btn" onClick={()=>{ if(!newNoteTitle.trim()) return; const id = onCreateNote(selectedFolder, newNoteTitle); setNewNoteTitle(""); setActiveNoteId(id); }}>Nouvelle</button>
+              </div>
+            </div>
+            <div className="card md:col-span-2 space-y-2">
+              <div className="font-medium">Éditeur</div>
+              {!activeNote && <div className="muted text-sm">Sélectionnez ou créez une note.</div>}
+              {activeNote && (
+                <>
+                  <input className="input" value={activeNote.title} onChange={e=>onUpdateNote(activeNote.id,{title:e.target.value})} />
+                  <textarea className="input min-h-[300px]" value={activeNote.content} onChange={e=>onUpdateNote(activeNote.id,{content:e.target.value})} placeholder="Texte/Markdown…"></textarea>
+                  <div className="flex justify-between items-center">
+                    <div className="text-xs muted">Modifiée: {format(new Date(activeNote.updatedAt), "dd MMM yyyy HH:mm", {locale: fr})}</div>
+                    <button className="btn" onClick={()=>{ onDeleteNote(activeNote.id); setActiveNoteId(null); }}>Supprimer</button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        );
+      }
+
+      function FinancePanel({ finance, onAddTx, onRemoveTx }){
+        const [label,setLabel]=useState(""); const [amount,setAmount]=useState(0);
+        const [date,setDate]=useState(format(new Date(),'yyyy-MM-dd'));
+        const [categoryId,setCategoryId]=useState(finance.categories[0]?.id||"");
+        const [accountId,setAccountId]=useState(finance.accounts[0]?.id||"");
+        const income = finance.transactions.filter(t=> (finance.categories.find(c=>c.id===t.categoryId)?.type)==='income').reduce((a,b)=>a+Number(b.amount||0),0);
+        const expense = finance.transactions.filter(t=> (finance.categories.find(c=>c.id===t.categoryId)?.type)==='expense').reduce((a,b)=>a+Number(b.amount||0),0);
+        const balance = income - expense;
+        const byCat = finance.categories.filter(c=>c.type==='expense').map(c=> ({
+          name:c.name, value: Math.abs(finance.transactions.filter(t=>t.categoryId===c.id).reduce((a,b)=>a+Number(b.amount||0),0))
+        })).filter(d=>d.value>0);
+        const totalExp = byCat.reduce((a,b)=>a+b.value,0) || 1;
+        return (
+          <div className="space-y-4">
+            <div className="grid md:grid-cols-3 gap-3">
+              <div className="card"><div className="muted text-sm">Revenus</div><div className="text-3xl font-semibold">{income.toFixed(2)} €</div></div>
+              <div className="card"><div className="muted text-sm">Dépenses</div><div className="text-3xl font-semibold">{expense.toFixed(2)} €</div></div>
+              <div className="card"><div className="muted text-sm">Solde</div><div className="text-3xl font-semibold">{balance.toFixed(2)} €</div></div>
+            </div>
+            <div className="card space-y-2">
+              <div className="font-medium">Répartition des dépenses</div>
+              {byCat.length===0 && <div className="muted text-sm">Aucune dépense saisie.</div>}
+              {byCat.map((d,i)=>(
+                <div key={i} className="flex items-center gap-2">
+                  <div className="w-40">{d.name}</div>
+                  <div className="flex-1 h-2 bg-slate-200 dark:bg-slate-700 rounded-full">
+                    <div className="h-2 bg-slate-900 dark:bg-slate-100 rounded-full" style={{width: (d.value/totalExp*100).toFixed(1)+"%"}}></div>
+                  </div>
+                  <div className="w-24 text-right tabular-nums">{d.value.toFixed(2)} €</div>
+                </div>
+              ))}
+            </div>
+            <div className="card grid md:grid-cols-6 gap-2 items-end">
+              <input className="input" type="date" value={date} onChange={e=>setDate(e.target.value)} />
+              <input className="input" value={label} onChange={e=>setLabel(e.target.value)} placeholder="Libellé" />
+              <input className="input" type="number" value={amount} onChange={e=>setAmount(Number(e.target.value)||0)} placeholder="Montant" />
+              <select className="input" value={categoryId} onChange={e=>setCategoryId(e.target.value)}>
+                {finance.categories.map(c=> <option key={c.id} value={c.id}>{c.name}</option>)}
+              </select>
+              <select className="input" value={accountId} onChange={e=>setAccountId(e.target.value)}>
+                {finance.accounts.map(a=> <option key={a.id} value={a.id}>{a.name}</option>)}
+              </select>
+              <button className="btn btn-primary" onClick={()=>{ if(!label.trim()) return; onAddTx({date,label,amount,categoryId,accountId}); setLabel(""); setAmount(0); }}>Ajouter</button>
+            </div>
+            <div className="card space-y-2">
+              <div className="font-medium">Transactions</div>
+              {finance.transactions.length===0 && <div className="muted text-sm">Aucune transaction.</div>}
+              {finance.transactions.map(t=>(
+                <div key={t.id} className="flex items-center gap-3 border border-slate-200 dark:border-slate-700 rounded-xl p-2">
+                  <div className="w-24 text-sm">{format(new Date(t.date),'dd/MM/yyyy')}</div>
+                  <div className="flex-1">{t.label}</div>
+                  <div className="w-40 text-sm">{finance.categories.find(c=>c.id===t.categoryId)?.name||"—"}</div>
+                  <div className={"w-28 text-right tabular-nums " + (Number(t.amount)>=0? 'text-emerald-600':'text-red-600')}>{Number(t.amount).toFixed(2)} €</div>
+                  <button className="btn" onClick={()=>onRemoveTx(t.id)}>Supprimer</button>
+                </div>
+              ))}
+            </div>
+          </div>
+        );
+      }
+
+      function NutritionPanel({ nutrition, onAddMeal, onAddItem, onRemoveMeal, onRemoveItem }){
+        const [date,setDate]=useState(format(new Date(),'yyyy-MM-dd'));
+        const [mealName,setMealName]=useState("Déjeuner");
+        const mealsForDay = nutrition.meals.filter(m=>m.date===date);
+        const totals = mealsForDay.reduce((acc,m)=>{ m.items.forEach(i=>{ acc.kcal+=Number(i.kcal)||0; acc.protein+=Number(i.protein)||0; acc.carbs+=Number(i.carbs)||0; acc.fat+=Number(i.fat)||0; }); return acc; }, {kcal:0,protein:0,carbs:0,fat:0});
+        return (
+          <div className="space-y-4">
+            <div className="card grid md:grid-cols-4 gap-2 items-end">
+              <input className="input" type="date" value={date} onChange={e=>setDate(e.target.value)} />
+              <input className="input" value={mealName} onChange={e=>setMealName(e.target.value)} placeholder="Nom du repas" />
+              <button className="btn btn-primary" onClick={()=>onAddMeal({date, name: mealName})}>Ajouter un repas</button>
+              <div className="text-sm md:text-right">Total: {totals.kcal} kcal • P {totals.protein}g • G {totals.fat}g • Gl {totals.carbs}g</div>
+            </div>
+            <div className="grid md:grid-cols-2 gap-3">
+              {mealsForDay.map(meal=>(
+                <div className="card space-y-2" key={meal.id}>
+                  <div className="flex items-center justify-between">
+                    <div className="font-medium">{meal.name}</div>
+                    <div className="flex gap-2">
+                      <button className="btn">Analyser une photo (à brancher IA)</button>
+                      <button className="btn" onClick={()=>onRemoveMeal(meal.id)}>Supprimer</button>
+                    </div>
+                  </div>
+                  {meal.items.map(it=>(
+                    <div key={it.id} className="grid grid-cols-6 gap-2 items-center border border-slate-200 dark:border-slate-700 rounded-xl p-2">
+                      <div className="col-span-2">{it.foodName}</div>
+                      <div className="text-sm">{it.qty} {it.unit}</div>
+                      <div className="text-right text-sm">{it.kcal} kcal</div>
+                      <div className="text-right text-sm">P {it.protein}g</div>
+                      <div className="text-right text-sm">G {it.fat}g</div>
+                      <div className="text-right text-sm">Gl {it.carbs}g</div>
+                      <button className="btn" onClick={()=>onRemoveItem(meal.id, it.id)}>Supprimer</button>
+                    </div>
+                  ))}
+                  <MealItemEditor onAdd={item=>onAddItem(meal.id, item)} />
+                </div>
+              ))}
+            </div>
+          </div>
+        );
+      }
+
+      function MealItemEditor({onAdd}){
+        const [foodName,setFoodName]=useState("");
+        const [qty,setQty]=useState(100); const [unit,setUnit]=useState("g");
+        const [kcal,setKcal]=useState(0); const [protein,setProtein]=useState(0); const [carbs,setCarbs]=useState(0); const [fat,setFat]=useState(0);
+        return (
+          <div className="grid md:grid-cols-7 gap-2 items-end">
+            <input className="input" value={foodName} onChange={e=>setFoodName(e.target.value)} placeholder="Aliment (ex: riz cru)"/>
+            <input className="input" type="number" value={qty} onChange={e=>setQty(Number(e.target.value)||0)} placeholder="Qté"/>
+            <input className="input" value={unit} onChange={e=>setUnit(e.target.value)} placeholder="Unité"/>
+            <input className="input" type="number" value={kcal} onChange={e=>setKcal(Number(e.target.value)||0)} placeholder="kcal"/>
+            <input className="input" type="number" value={protein} onChange={e=>setProtein(Number(e.target.value)||0)} placeholder="Prot (g)"/>
+            <input className="input" type="number" value={fat} onChange={e=>setFat(Number(e.target.value)||0)} placeholder="Lip (g)"/>
+            <input className="input" type="number" value={carbs} onChange={e=>setCarbs(Number(e.target.value)||0)} placeholder="Gluc (g)"/>
+            <button className="btn btn-primary" onClick={()=>{ if(!foodName.trim()) return; onAdd({foodName, qty, unit, kcal, protein, carbs, fat}); setFoodName(''); setQty(100); setUnit('g'); setKcal(0); setProtein(0); setCarbs(0); setFat(0); }}>Ajouter</button>
+          </div>
+        );
+      }
+
+      function IntegrationsPanel({integrations, onUpdateApple}){
+        const [enabled,setEnabled]=useState(!!integrations.appleCalendar.enabled);
+        const [hint,setHint]=useState(integrations.appleCalendar.accountHint||"");
+        return (
+          <div className="card space-y-3">
+            <div className="font-medium">Apple Calendar</div>
+            <div className="text-sm muted">Prévu pour un branchement CalDAV/iCloud (backend requis).</div>
+            <div className="flex items-center gap-2">
+              <label className="flex items-center gap-2">
+                <input type="checkbox" checked={enabled} onChange={e=>{ setEnabled(e.target.checked); onUpdateApple({enabled:e.target.checked}); }} />
+                Activer
+              </label>
+              <input className="input" placeholder="Compte iCloud (indice)" value={hint} onChange={e=>{ setHint(e.target.value); onUpdateApple({accountHint:e.target.value}); }} />
+              <button className="btn" onClick={()=>onUpdateApple({lastSync: new Date().toISOString()})}>Simuler une synchro</button>
+            </div>
+            <div className="text-sm">Dernière synchro : {integrations.appleCalendar.lastSync ? format(new Date(integrations.appleCalendar.lastSync), "dd MMM yyyy HH:mm", {locale: fr}) : "Jamais"}</div>
+          </div>
+        );
+      }
+
+      function SettingsPanel({settings, onUpdate}){
+        const [sow,setSow]=useState(String(settings.startOfWeek??1));
+        const [work,setWork]=useState(settings.pomodoro?.work ?? 25);
+        const [brk,setBrk]=useState(settings.pomodoro?.break ?? 5);
+        const [lbrk,setLbrk]=useState(settings.pomodoro?.longBreak ?? 15);
+        return (
+          <div className="card grid md:grid-cols-3 gap-3">
+            <div>
+              <div className="text-sm muted mb-1">Début de semaine</div>
+              <select className="input" value={sow} onChange={e=>{ setSow(e.target.value); onUpdate({startOfWeek:Number(e.target.value)}); }}>
+                <option value="0">Dimanche</option><option value="1">Lundi</option>
+              </select>
+            </div>
+            <div>
+              <div className="text-sm muted mb-1">Pomodoro – Travail (min)</div>
+              <input className="input" type="number" value={work} onChange={e=>{ const v=Number(e.target.value)||25; setWork(v); onUpdate({ pomodoro: { ...settings.pomodoro, work: v } }); }} />
+            </div>
+            <div>
+              <div className="text-sm muted mb-1">Pomodoro – Pause (min)</div>
+              <input className="input" type="number" value={brk} onChange={e=>{ const v=Number(e.target.value)||5; setBrk(v); onUpdate({ pomodoro: { ...settings.pomodoro, break: v } }); }} />
+            </div>
+            <div>
+              <div className="text-sm muted mb-1">Pomodoro – Longue pause (min)</div>
+              <input className="input" type="number" value={lbrk} onChange={e=>{ const v=Number(e.target.value)||15; setLbrk(v); onUpdate({ pomodoro: { ...settings.pomodoro, longBreak: v } }); }} />
+            </div>
+          </div>
+        );
+      }
+
+      function TaskEditor({onCreate}){
+        const [title,setTitle]=useState(""); const [notes,setNotes]=useState("");
+        const [priority,setPriority]=useState("moyenne"); const [due,setDue]=useState("");
+        const create=()=>{ if(!title.trim()) return; onCreate({ id:uid(), title, notes, priority, due: due? new Date(due).toISOString(): null, createdAt: new Date().toISOString() }); setTitle(''); setNotes(''); setPriority('moyenne'); setDue(''); };
+        return (
+          <div className="space-y-2">
+            <input className="input" value={title} onChange={e=>setTitle(e.target.value)} placeholder="Titre" />
+            <textarea className="input h-24" value={notes} onChange={e=>setNotes(e.target.value)} placeholder="Notes"></textarea>
+            <div className="grid grid-cols-2 gap-2">
+              <select className="input" value={priority} onChange={e=>setPriority(e.target.value)}>
+                <option value="haute">Haute</option><option value="moyenne">Moyenne</option><option value="basse">Basse</option>
+              </select>
+              <input className="input" type="datetime-local" value={due} onChange={e=>setDue(e.target.value)} />
+            </div>
+            <button className="btn btn-primary" onClick={create}>Créer</button>
+          </div>
+        );
+      }
+
+      function WeeklyReview({data}){
+        const weekStart = startOfWeek(new Date(), {weekStartsOn:1});
+        const weekEnd   = addDays(weekStart,6);
+        const tasksDoneThisWeek = data.tasks.filter(t=> t.doneAt && new Date(t.doneAt) >= startOfDay(weekStart) && new Date(t.doneAt) <= endOfDay(weekEnd));
+        const habitsTodayPct = data.habits.length ? Math.round(
+          data.habits.map(h=>{
+            const key = format(new Date(),'yyyy-MM-dd'); const v = h.log.find(l=>l.date===key)?.value || 0;
+            return Math.min(1, v / (h.target||1));
+          }).reduce((a,b)=>a+b,0) / data.habits.length * 100
+        ) : 0;
+        return (
+          <div className="grid md:grid-cols-3 gap-3">
+            <div className="card"><div className="muted text-sm">Tâches terminées (cette semaine)</div><div className="text-3xl font-semibold">{tasksDoneThisWeek.length}</div><div className="text-sm muted mt-1">{format(weekStart,'dd MMM',{locale:fr})} → {format(weekEnd,'dd MMM',{locale:fr})}</div></div>
+            <div className="card"><div className="muted text-sm">Habitudes – accomplissement du jour</div><div className="h-2 w-full bg-slate-200 dark:bg-slate-700 rounded-full mt-2"><div className="h-2 bg-slate-900 dark:bg-slate-100 rounded-full" style={{width: habitsTodayPct+'%'}}></div></div><div className="text-sm mt-2">{habitsTodayPct}%</div></div>
+            <div className="card"><div className="muted text-sm">Objectifs en cours</div><div className="text-3xl font-semibold">{data.goals.length}</div></div>
+          </div>
+        );
+      }
+
+      function App(){
+        const [data,setData] = useLocalState(LS_KEY, DEFAULT_DATA);
+        const [activeTab,setActiveTab] = useState("dashboard");
+        const [activeDay,setActiveDay] = useState(new Date());
+
+        // tasks
+        const addTask = ({title, priority}) => setData(d=> ({...d, tasks:[{id:uid(), title, notes:'', createdAt:new Date().toISOString(), priority, status:'todo'}, ...d.tasks]}));
+        const toggleTask = (id) => setData(d=> ({...d, tasks: d.tasks.map(t=> t.id===id? {...t, doneAt: t.doneAt? null : new Date().toISOString()} : t)}));
+        const removeTask = (id) => setData(d=> ({...d, tasks: d.tasks.filter(t=>t.id!==id)}));
+        const updateTask = (id, updater) => setData(d=> ({...d, tasks: d.tasks.map(t=> t.id===id? updater(t): t).filter(Boolean)}));
+
+        // habits
+        const addHabit = ({title, target, unit}) => setData(d=> ({...d, habits:[...d.habits, {id:uid(), title, target, unit, freq:"daily", log:[] }]}));
+        const logHabit = (id, delta) => setData(d=> ({...d, habits: d.habits.map(h=>{
+          if(h.id!==id) return h; const key = format(new Date(),'yyyy-MM-dd'); const cur=h.log.find(l=>l.date===key);
+          if(cur){ cur.value=Math.max(0, cur.value+delta); return {...h, log:[...h.log]}; }
+          return {...h, log:[...h.log, {date:key, value:Math.max(0, delta)}]};
+        })}));
+        const removeHabit = (id)=> setData(d=> ({...d, habits: d.habits.filter(h=>h.id!==id)}));
+
+        // goals
+        const addGoal = ({title, deadline, why}) => setData(d=> ({...d, goals:[...d.goals, {id:uid(), title, deadline, why, keyResults:[] }]}));
+        const updateGoal = (id, patch) => setData(d=> ({...d, goals: d.goals.map(g=> g.id===id? {...g, ...patch}: g)}));
+        const removeGoal = (id) => setData(d=> ({...d, goals: d.goals.filter(g=>g.id!==id)}));
+
+        // journal
+        const addEntry = ({date, text}) => setData(d=> ({...d, journal:[{id:uid(), date, text}, ...d.journal]}));
+        const removeEntry = (id) => setData(d=> ({...d, journal: d.journal.filter(e=>e.id!==id)}));
+
+        // notes
+        const createFolder = (name)=> setData(d=> ({...d, notes:{...d.notes, folders:[...d.notes.folders, {id:uid(), name, parentId:'root'}]}}));
+        const createNote = (folderId, title)=> { const id=uid(); setData(d=> ({...d, notes:{...d.notes, notes:[{id, title, content:'', folderId, createdAt:new Date().toISOString(), updatedAt:new Date().toISOString()}, ...d.notes.notes]}})); return id; };
+        const updateNote = (id, patch)=> setData(d=> ({...d, notes:{...d.notes, notes: d.notes.notes.map(n=> n.id===id? {...n, ...patch, updatedAt:new Date().toISOString()}: n)}}));
+        const deleteNote = (id)=> setData(d=> ({...d, notes:{...d.notes, notes: d.notes.notes.filter(n=>n.id!==id)}}));
+
+        // finance
+        const addTx = ({date,label,amount,categoryId,accountId}) => setData(d=> ({...d, finance:{...d.finance, transactions:[{id:uid(), date, label, amount:Number(amount), categoryId, accountId, notes:''}, ...d.finance.transactions]}}));
+        const removeTx = (id) => setData(d=> ({...d, finance:{...d.finance, transactions: d.finance.transactions.filter(t=>t.id!==id)}}));
+
+        // nutrition
+        const addMeal = ({date, name}) => setData(d=> ({...d, nutrition:{...d.nutrition, meals:[...d.nutrition.meals, {id:uid(), date, name, items:[], photos:[]}]}}));
+        const addMealItem = (mealId, item) => setData(d=> ({...d, nutrition:{...d.nutrition, meals: d.nutrition.meals.map(m=> m.id===mealId? {...m, items:[...m.items, {id:uid(), ...item}]} : m)}}));
+        const removeMeal = (mealId)=> setData(d=> ({...d, nutrition:{...d.nutrition, meals: d.nutrition.meals.filter(m=>m.id!==mealId)}}));
+        const removeMealItem = (mealId, itemId)=> setData(d=> ({...d, nutrition:{...d.nutrition, meals: d.nutrition.meals.map(m=> m.id===mealId? {...m, items: m.items.filter(i=>i.id!==itemId)}: m)}}));
+
+        // integrations
+        const updateApple = (patch)=> setData(d=> ({...d, integrations:{...d.integrations, appleCalendar:{...d.integrations.appleCalendar, ...patch}}}));
+
+        const todayTasks = useMemo(()=> data.tasks.filter(t=> !t.doneAt && (!t.due || isSameDay(new Date(t.due), new Date()))), [data.tasks]);
+        const doneCount = data.tasks.filter(t=>t.doneAt).length;
+        const totalCount = data.tasks.length || 1;
+
+        const Tabs = ["dashboard","planner","tasks","habits","goals","journal","finance","nutrition","notes","integrations","review","settings"];
+
+        const handleExport=()=>{
+          const blob = new Blob([JSON.stringify(data,null,2)], {type:"application/json"});
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a"); a.href=url; a.download = `life-planner-${new Date().toISOString().slice(0,10)}.json`; a.click();
+          URL.revokeObjectURL(url);
+        };
+        const handleImport=(text)=>{ try { const parsed = JSON.parse(text); setData(parsed); alert("Import réussi ✅"); } catch { alert("Fichier invalide"); } };
+
+        return (
+          <div className="p-4 max-w-7xl mx-auto space-y-4">
+            <Header onExport={handleExport} onImport={handleImport} />
+            <div className="flex flex-wrap gap-2">
+              {Tabs.map(t=> (
+                <button key={t} className={"btn "+(activeTab===t?"btn-primary":"")} onClick={()=>setActiveTab(t)}>{t}</button>
+              ))}
+            </div>
+
+            {activeTab==="dashboard" && (
+              <div className="space-y-4">
+                <div className="grid lg:grid-cols-3 gap-3">
+                  <div className="lg:col-span-2 space-y-3">
+                    <QuickAdd onAddTask={addTask} />
+                    <div className="card">
+                      <div className="font-medium mb-2">Tâches du jour</div>
+                      <TaskList tasks={todayTasks} onToggle={toggleTask} onRemove={removeTask} />
+                    </div>
+                  </div>
+                  <div className="space-y-3">
+                    <Pomodoro settings={data.settings.pomodoro} />
+                    <div className="card">
+                      <div className="font-medium mb-2">Statut</div>
+                      <div className="text-sm">{doneCount} / {totalCount} tâches complétées</div>
+                      <div className="h-2 w-full bg-slate-200 dark:bg-slate-700 rounded-full mt-2"><div className="h-2 bg-slate-900 dark:bg-slate-100 rounded-full" style={{width: Math.round((doneCount/totalCount)*100)+'%'}}></div></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {activeTab==="planner" && (
+              <div className="space-y-4">
+                <div className="grid md:grid-cols-3 gap-3">
+                  <div className="card">
+                    <div className="font-medium mb-2">Date</div>
+                    <input className="input w-full" type="date" value={format(activeDay,'yyyy-MM-dd')} onChange={e=>setActiveDay(new Date(e.target.value+"T12:00:00"))} />
+                  </div>
+                  <div className="card md:col-span-2">
+                    <div className="font-medium mb-2">Tâches du {format(activeDay, 'dd MMM yyyy', {locale: fr})}</div>
+                    <TaskList tasks={data.tasks.filter(t=> t.due && isSameDay(new Date(t.due), activeDay))} onToggle={toggleTask} onRemove={removeTask} />
+                  </div>
+                </div>
+                <WeeklyPlanner date={activeDay} tasks={data.tasks} onAddBlock={(day, block)=>{
+                  const due = new Date(day); const [h,m]=block.start.split(":").map(Number); due.setHours(h,m,0,0);
+                  setData(d=> ({...d, tasks:[...d.tasks, {id:uid(), title:block.title, priority:"moyenne", due:due.toISOString(), createdAt:new Date().toISOString()}]}));
+                }} />
+                <Eisenhower tasks={data.tasks} onUpdate={(id,updater)=> updateTask(id, updater)} />
+              </div>
+            )}
+
+            {activeTab==="tasks" && (
+              <div className="grid md:grid-cols-2 gap-3">
+                <div className="card">
+                  <div className="font-medium mb-2">Toutes les tâches</div>
+                  <TaskList tasks={data.tasks} onToggle={toggleTask} onRemove={removeTask} />
+                </div>
+                <div className="card">
+                  <div className="font-medium mb-2">Nouvelle tâche</div>
+                  <TaskEditor onCreate={(t)=> setData(d=> ({...d, tasks: [t, ...d.tasks]}))} />
+                </div>
+              </div>
+            )}
+
+            {activeTab==="habits" && <Habits habits={data.habits} onAdd={addHabit} onLog={logHabit} onRemove={removeHabit} />}
+            {activeTab==="goals" && <Goals goals={data.goals} onAdd={addGoal} onUpdate={updateGoal} onRemove={removeGoal} />}
+            {activeTab==="journal" && <Journal entries={data.journal} onAdd={addEntry} onRemove={removeEntry} />}
+            {activeTab==="finance" && <FinancePanel finance={data.finance} onAddTx={addTx} onRemoveTx={removeTx} />}
+            {activeTab==="nutrition" && <NutritionPanel nutrition={data.nutrition} onAddMeal={addMeal} onAddItem={addMealItem} onRemoveMeal={removeMeal} onRemoveItem={removeMealItem} />}
+            {activeTab==="notes" && <NotesPanel data={data.notes} onCreateFolder={createFolder} onCreateNote={createNote} onUpdateNote={updateNote} onDeleteNote={deleteNote} />}
+            {activeTab==="integrations" && <IntegrationsPanel integrations={data.integrations} onUpdateApple={updateApple} />}
+            {activeTab==="review" && <WeeklyReview data={data} />}
+            {activeTab==="settings" && <SettingsPanel settings={data.settings} onUpdate={(patch)=> setData(d=> ({...d, settings:{...d.settings, ...patch}}))} />}
+
+            <footer className="text-center text-xs muted py-6">
+              Données stockées localement (localStorage). Certaines intégrations nécessitent un backend (Apple Calendar, IA nutrition).
+            </footer>
+          </div>
+        );
+      }
+
+      const root = createRoot(document.getElementById("root"));
+      root.render(React.createElement(App));
+    </script>
+  </body>
+</html>
